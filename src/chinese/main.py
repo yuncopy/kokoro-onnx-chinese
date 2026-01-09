@@ -118,9 +118,12 @@ async def generate_speech_api(
             # 文件保存到 AUDIO_OUTPUT_DIR
             output_path = os.path.join(AUDIO_OUTPUT_DIR, f"{safe_filename}.{format}")
         else:
-            # 临时文件现在在 generated_audio 目录下创建
+            # 临时文件仍在 BASE_DIR (chinese/) 下创建，或可指定 AUDIO_OUTPUT_DIR
             fd, output_path = tempfile.mkstemp(suffix=f".{format}", dir=AUDIO_OUTPUT_DIR)
-            os.close(fd) 
+            #fd, output_path = tempfile.mkstemp(suffix=f".{format}", dir=BASE_DIR)
+            # 若希望临时文件也在 generated_audio 目录：
+            # fd, output_path = tempfile.mkstemp(suffix=".wav", dir=AUDIO_OUTPUT_DIR)
+            os.close(fd)
 
         # 根据格式选择适当的写入方法
         if format == 'wav':
