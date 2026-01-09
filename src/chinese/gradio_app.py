@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import signal
+import json
 from typing import Optional
 
 
@@ -123,11 +124,29 @@ def create_gradio_app():
                     lines=5
                 )
 
+                # 从 choices.json 加载声音选项
+                with open("choices.json", "r", encoding="utf-8") as f:
+                    choices_data = json.load(f)
+                    all_voice_choices = choices_data.get("choices", ["zf_001"])  # 完整列表
+                    
+                # 默认只显示前10个声音选项
+                initial_voice_choices = all_voice_choices[:10]
+                
+                # 如果超过10个选项，则添加“显示更多”选项
+                if len(all_voice_choices) > 10:
+                    initial_voice_choices.append("显示更多...")
+
                 voice_dropdown = gr.Dropdown(
-                    choices=["zf_001"],  # 可以根据实际可用声音调整
-                    value="zf_001",
+                    choices=initial_voice_choices,
+                    value=all_voice_choices[0] if all_voice_choices else "zf_001",
                     label="选择声音"
                 )
+                
+                # 用于存储完整声音列表的隐藏组件
+                all_voices_json = gr.JSON(value={"all_voices": all_voice_choices}, visible=False)
+                
+                # 隐藏字段用于标识是否已显示全部选项
+                show_all_state = gr.State(value=False)
 
                 speed_slider = gr.Slider(
                     minimum=0.5,
@@ -148,11 +167,38 @@ def create_gradio_app():
                     label="音频格式"
                 )
 
+                # 显示更多语音的按钮
+                show_more_btn = gr.Button("显示更多语音", variant="secondary")
+                
                 generate_btn = gr.Button("🔊 生成语音", variant="primary")
 
             with gr.Column():
                 audio_output = gr.Audio(label="播放音频", type="filepath")
 
+        # 处理显示更多语音按钮的点击事件
+        def show_all_voices(all_voices_data):
+            all_voices_list = all_voices_data.get("all_voices", ["zf_001"])
+            return gr.update(choices=all_voices_list, value=all_voices_list[0])
+        
+        show_more_btn.click(
+            fn=show_all_voices,
+            inputs=[all_voices_json],
+            outputs=[voice_dropdown]
+        )
+        
+        # 处理下拉框选择事件，如果选择"显示更多..."，则更新选项
+        def on_voice_change(voice_selection, all_voices_data):
+            if voice_selection == "显示更多...":
+                all_voices_list = all_voices_data.get("all_voices", ["zf_001"])
+                return gr.update(choices=all_voices_list, value=all_voices_list[0])
+            return gr.update(value=voice_selection)
+        
+        voice_dropdown.change(
+            fn=on_voice_change,
+            inputs=[voice_dropdown, all_voices_json],
+            outputs=[voice_dropdown]
+        )
+        
         # 事件处理
         generate_btn.click(
             fn=interface.generate_speech,
