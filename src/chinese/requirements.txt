@@ -60,3 +60,7 @@ typing_extensions==4.13.2
 uritemplate==4.1.1
 urllib3==2.4.0
 uvicorn==0.34.2
+gradio==5.11.0
+requests==2.32.3
+pydub==0.25.1
+ffmpeg-python==0.2.0

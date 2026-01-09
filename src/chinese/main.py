@@ -20,12 +20,17 @@ Usage:
 import os
 import logging
 import uvicorn
+import socket
+import subprocess
+import signal
 from fastapi import FastAPI, HTTPException, Body
 from fastapi.responses import FileResponse
 import soundfile as sf
 from misaki import zh
 from kokoro_onnx import Kokoro
 import tempfile
+import numpy as np
+from pydub import AudioSegment
 
 # 调整导入，并定义新的目录常量
 from download_deps import check_and_download_dependencies, ensure_dir_exists
@@ -75,7 +80,8 @@ async def generate_speech_api(
     text: str = Body(..., description="要转换为语音的文本"),
     voice: str = Body(..., description="使用的声音模型，例如 'zf_001'"),
     filename: str = Body(None, description="可选，生成的语音文件名（不含路径和后缀，默认为临时文件）"),
-    speed: float = Body(1.0, description="语音速度，支持小数，默认为1.0")
+    speed: float = Body(1.0, description="语音速度，支持小数，默认为1.0"),
+    format: str = Body("wav", description="音频格式，支持 wav, mp3, flac，默认为 wav")
 ):
     if not kokoro_model or not g2p_converter:
         raise HTTPException(status_code=503, detail="模型服务尚未准备好，请稍后再试或检查启动日志。")
@@ -92,12 +98,13 @@ async def generate_speech_api(
             if not safe_filename_base: # 如果处理后为空，则不使用缓存逻辑或赋一个默认值（这里选择不使用）
                 pass
             else:
-                cached_file_path = check_audio_cache(safe_filename_base, AUDIO_OUTPUT_DIR)
+                cached_file_path = check_audio_cache(f"{safe_filename_base}.{format}", AUDIO_OUTPUT_DIR)
                 if cached_file_path:
                     logging.info(f"缓存命中：找到文件 {cached_file_path}，直接返回。")
-                    return FileResponse(cached_file_path, media_type='audio/wav', filename=os.path.basename(cached_file_path))
+                    media_type = f"audio/{format}"
+                    return FileResponse(cached_file_path, media_type=media_type, filename=os.path.basename(cached_file_path))
                 else:
-                    logging.info(f"缓存未命中：文件 {safe_filename_base}.wav 在 {AUDIO_OUTPUT_DIR} 中未找到，将进行生成。")
+                    logging.info(f"缓存未命中：文件 {safe_filename_base}.{format} 在 {AUDIO_OUTPUT_DIR} 中未找到，将进行生成。")
 
         phonemes, _ = g2p_converter(text)
         samples, sample_rate = kokoro_model.create(phonemes, voice=voice, speed=speed, is_phonemes=True)
@@ -109,26 +116,92 @@ async def generate_speech_api(
             if not safe_filename:
                 safe_filename = "generated_audio" # Fallback if filename becomes empty after sanitizing
             # 文件保存到 AUDIO_OUTPUT_DIR
-            output_path = os.path.join(AUDIO_OUTPUT_DIR, f"{safe_filename}.wav")
+            output_path = os.path.join(AUDIO_OUTPUT_DIR, f"{safe_filename}.{format}")
         else:
-            # 临时文件仍在 BASE_DIR (chinese/) 下创建，或可指定 AUDIO_OUTPUT_DIR
-            fd, output_path = tempfile.mkstemp(suffix=".wav", dir=BASE_DIR)
-            # 若希望临时文件也在 generated_audio 目录：
-            # fd, output_path = tempfile.mkstemp(suffix=".wav", dir=AUDIO_OUTPUT_DIR)
+            # 临时文件现在在 generated_audio 目录下创建
+            fd, output_path = tempfile.mkstemp(suffix=f".{format}", dir=AUDIO_OUTPUT_DIR)
             os.close(fd) 
 
-        sf.write(output_path, samples, sample_rate)
+        # 根据格式选择适当的写入方法
+        if format == 'wav':
+            sf.write(output_path, samples, sample_rate)
+        elif format == 'flac':
+            sf.write(output_path, samples, sample_rate, format='FLAC')
+        elif format == 'mp3':
+            # 先保存为WAV临时文件，再转换为MP3
+            temp_wav_path = output_path.replace('.mp3', '_temp.wav')
+            sf.write(temp_wav_path, samples, sample_rate)
+            
+            # 使用pydub将WAV转换为MP3
+            audio = AudioSegment.from_wav(temp_wav_path)
+            audio.export(output_path, format='mp3')
+            
+            # 删除临时WAV文件
+            if os.path.exists(temp_wav_path):
+                os.remove(temp_wav_path)
+        else:  # 默认为 wav
+            sf.write(output_path, samples, sample_rate)
+            
         logging.info(f"语音文件已生成: {output_path}")
         
-        return FileResponse(output_path, media_type='audio/wav', filename=os.path.basename(output_path))
+        media_type = f"audio/{format}"
+        return FileResponse(output_path, media_type=media_type, filename=os.path.basename(output_path))
     
     except Exception as e:
         logging.exception(f"语音合成失败: {e}")
         raise HTTPException(status_code=500, detail=f"语音合成失败: {str(e)}")
 
+def check_port_in_use(port):
+    """检查指定端口是否被占用"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.connect(('localhost', port))
+            return True
+        except ConnectionRefusedError:
+            return False
+
+def kill_process_on_port(port):
+    """终止占用指定端口的进程"""
+    try:
+        # 获取占用端口的进程ID
+        result = subprocess.run(['lsof', '-ti', f'tcp:{port}'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if result.returncode == 0 and result.stdout.strip():
+            pids = result.stdout.strip().split('\n')
+            for pid in pids:
+                if pid:
+                    logging.info(f"正在终止占用端口 {port} 的进程 PID: {pid}")
+                    os.kill(int(pid), signal.SIGTERM)
+                    # 等待进程结束
+                    try:
+                        os.waitpid(int(pid), 0)
+                    except OSError:
+                        # 进程可能已经结束
+                        pass
+            return True
+        else:
+            logging.info(f"端口 {port} 当前没有被占用")
+            return False
+    except Exception as e:
+        logging.warning(f"尝试终止端口 {port} 上的进程时出现错误: {e}")
+        # 尝试使用更简单的方式终止进程
+        try:
+            subprocess.run(['killall', '-9', 'python'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            logging.info("已尝试使用 killall 命令终止 Python 进程")
+        except Exception:
+            pass
+        return False
+
 if __name__ == "__main__":
     ensure_dir_exists(MODELS_DIR)
     ensure_dir_exists(AUDIO_OUTPUT_DIR)
+
+    # 检查端口 8210 是否被占用，如果是则终止占用进程
+    if check_port_in_use(8210):
+        logging.info("检测到端口 8210 被占用，正在终止占用进程...")
+        kill_process_on_port(8210)
+        # 等待一段时间让端口释放
+        import time
+        time.sleep(2)
 
     if check_and_download_dependencies():
         model_file_path = os.path.join(MODELS_DIR, "kokoro-v1.1-zh.onnx")
